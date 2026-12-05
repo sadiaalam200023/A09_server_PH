@@ -44,3 +44,48 @@ async function startServer() {
 }
 
 startServer();
+
+app.get("/featured-services", async (req, res) => {
+  try {
+    const services = await db
+      .collection("services")
+      .find({
+        approvalStatus: "approved",
+        isAvailable: true,
+      })
+      .sort({ createdAt: -1 })
+      .limit(6)
+      .toArray();
+
+    res.status(200).send(services);
+  } catch (error) {
+    console.error("Error fetching featured services:", error);
+    res.status(500).send({
+      message: "Failed to fetch featured services",
+    });
+  }
+});
+//all servuces
+app.get("/services", async (req, res) => {
+  try {
+    const services = await db
+      .collection("services")
+      .find({
+        approvalStatus: "approved",
+        isAvailable: true
+      })
+      .toArray();
+
+    res.status(200).send(services);
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).send({
+      message: "Failed to fetch services"
+    });
+  }
+});
+
+ app.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+  })
