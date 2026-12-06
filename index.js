@@ -66,25 +66,84 @@ app.get("/featured-services", async (req, res) => {
   }
 });
 //all servuces
+
 app.get("/services", async (req, res) => {
   try {
+    const {
+      search = "",
+      category = "",
+      serviceMode = "",
+      sort = "newest",
+    } = req.query;
+
+    // Build MongoDB filter
+    const query = {
+      approvalStatus: "approved",
+      isAvailable: true,
+    };
+
+    // Filter by category
+    if (category && category !== "All") {
+      query.category = category;
+    }
+
+    // Filter by service mode
+    if (serviceMode) {
+      query.serviceMode = serviceMode;
+    }
+
+    // Search by title OR category
+    if (typeof search === "string" && search.trim()) {
+      const escapedSearch = search.trim().replace(
+        /[.*+?^${}()|[\]\\]/g,
+        "\\$&"
+      );
+
+      query.$or = [
+        { title: { $regex: escapedSearch, $options: "i" } },
+        { category: { $regex: escapedSearch, $options: "i" } },
+      ];
+    }
+
+    // Sort options
+    let sortOption = { createdAt: -1 };
+
+    if (sort === "price-low") {
+      sortOption = { basePrice: 1 };
+    } else if (sort === "price-high") {
+      sortOption = { basePrice: -1 };
+    }
+
+    // Debugging logs BEFORE database query
+    console.log("REQUEST QUERY:", req.query);
+    console.log("MONGODB FILTER:", query);
+
+    // Fetch matching services
     const services = await db
       .collection("services")
-      .find({
-        approvalStatus: "approved",
-        isAvailable: true
-      })
+      .find(query)
+      .sort(sortOption)
       .toArray();
+
+    // Debugging logs AFTER database query
+    console.log("RESULT COUNT:", services.length);
+    console.log(
+      "RESULT MODES:",
+      services.map((service) => service.serviceMode)
+    );
 
     res.status(200).send(services);
 
   } catch (error) {
-    console.error(error);
+    console.error("Error fetching services:", error);
+
     res.status(500).send({
-      message: "Failed to fetch services"
+      message: "Failed to fetch services",
     });
   }
 });
+
+
 
  app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
