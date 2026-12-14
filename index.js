@@ -648,6 +648,188 @@ app.get("/technician/requests", async (req, res) => {
   }
 });
 
+app.patch("/technician/requests/:id/status", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { technicianEmail, status, finalAmount } = req.body;
+
+    // Validate booking ID
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        message: "Invalid booking ID.",
+      });
+    }
+
+    // Validate technician email
+    if (!technicianEmail) {
+      return res.status(400).json({
+        message: "Technician email is required.",
+      });
+    }
+
+    // Validate requested status
+    const allowedStatuses = [
+      "accepted",
+      "rejected",
+      "in-progress",
+      "completed",
+    ];
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({
+        message: "Invalid booking status.",
+      });
+    }
+
+    // Find booking assigned to this technician
+    const booking = await db.collection("bookings").findOne({
+      _id: new ObjectId(id),
+      technicianEmail: technicianEmail,
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        message: "Booking not found or you are not authorized to update it.",
+      });
+    }
+
+    // Validate status transitions
+    const validTransitions = {
+      requested: ["accepted", "rejected"],
+      accepted: ["in-progress"],
+      "in-progress": ["completed"],
+    };
+
+    if (!validTransitions[booking.status]?.includes(status)) {
+      return res.status(400).json({
+        message: `Cannot change booking status from ${booking.status} to ${status}.`,
+      });
+    }
+
+    // Prepare update fields
+    const updateFields = {
+      status: status,
+      updatedAt: new Date(),
+    };
+
+    // Validate and save final amount when completing a job
+    if (status === "completed") {
+      const amount = Number(finalAmount);
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({
+          message: "Please provide a valid final amount.",
+        });
+      }
+
+      updateFields.finalAmount = amount;
+    }
+
+    // Update booking
+    const result = await db.collection("bookings").updateOne(
+      {
+        _id: new ObjectId(id),
+        technicianEmail: technicianEmail,
+        status: booking.status,
+      },
+      {
+        $set: updateFields,
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(409).json({
+        message: "Booking was updated by another request. Please refresh.",
+      });
+    }
+
+    return res.status(200).json({
+      message: "Booking status updated successfully.",
+    });
+  } catch (error) {
+    console.error("Update technician booking error:", error);
+
+    return res.status(500).json({
+      message: "Internal server error while updating booking.",
+    });
+  }
+});
+
+
+app.get("/customer/bookings", async (req, res) => {
+  try {
+    const { email } = req.query;
+
+    if (!email) {
+      return res.status(400).json({
+        message: "Customer email is required.",
+      });
+    }
+
+    const bookings = await db.collection("bookings")
+      .find({ customerEmail: email })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    return res.status(200).json(bookings);
+  } catch (error) {
+    console.error("Fetch customer bookings error:", error);
+
+    return res.status(500).json({
+      message: "Failed to fetch bookings.",
+    });
+  }
+});
+
+app.patch("/customer/bookings/:id/cancel", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { email } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        message: "Invalid booking ID.",
+      });
+    }
+
+    if (!email) {
+      return res.status(400).json({
+        message: "Customer email is required.",
+      });
+    }
+
+    const result = await db.collection("bookings").updateOne(
+      {
+        _id: new ObjectId(id),
+        customerEmail: email,
+        status: "requested",
+      },
+      {
+        $set: {
+          status: "cancelled",
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(400).json({
+        message: "Booking cannot be cancelled. It may no longer be requested.",
+      });
+    }
+
+    return res.status(200).json({
+      message: "Booking cancelled successfully.",
+    });
+  } catch (error) {
+    console.error("Cancel booking error:", error);
+
+    return res.status(500).json({
+      message: "Failed to cancel booking.",
+    });
+  }
+});
+
 // ==========================================
 // START SERVER
 // ==========================================
