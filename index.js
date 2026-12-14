@@ -422,8 +422,8 @@ app.patch("/admin/services/:id/approval", async (req, res) => {
     const { approvalStatus } = req.body;
 
     if (!ObjectId.isValid(id)) {
-      return res.status(404).send({
-        message: "Service not found.",
+      return res.status(400).send({
+        message: "Invalid service ID.",
       });
     }
 
@@ -438,6 +438,7 @@ app.patch("/admin/services/:id/approval", async (req, res) => {
       {
         $set: {
           approvalStatus,
+          reviewedAt: new Date(),
         },
       }
     );
@@ -610,7 +611,42 @@ app.post("/bookings", async (req, res) => {
     });
   }
 });
+//
 
+
+
+app.get("/technician/requests", async (req, res) => {
+  try {
+    const { email, status } = req.query;
+
+    if (!email) {
+      return res.status(400).send({
+        message: "Technician email is required.",
+      });
+    }
+
+    const query = {
+      technicianEmail: email,
+    };
+
+    if (status && status !== "All") {
+      query.status = status;
+    }
+
+    const requests = await db
+      .collection("bookings")
+      .find(query)
+      .sort({ preferredDate: -1 })
+      .toArray();
+
+    res.send(requests);
+  } catch (error) {
+    console.error(error);
+    res.status(500).send({
+      message: "Failed to fetch booking requests.",
+    });
+  }
+});
 
 // ==========================================
 // START SERVER
@@ -623,6 +659,214 @@ async function startServer() {
     console.log(`Server is running on port ${PORT}`);
   });
 }
+
+//
+// GET: Fetch services created by a technician
+app.get("/technician/my-services", async (req, res) => {
+  try {
+    const { email } = req.query;
+
+    if (!email || typeof email !== "string") {
+      return res.status(400).send({
+        message: "Technician email is required.",
+      });
+    }
+
+    const services = await db
+      .collection("services")
+      .find({ technicianEmail: email })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.send(services);
+  } catch (error) {
+    console.error("Error fetching technician services:", error);
+    res.status(500).send({
+      message: "Failed to fetch services.",
+    });
+  }
+});
+
+// UPDATE: Edit a service
+app.patch("/technician/my-services/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      technicianEmail,
+      title,
+      category,
+      description,
+      image,
+      basePrice,
+      estimatedDuration,
+      serviceMode,
+      serviceArea,
+    } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        message: "Invalid service ID.",
+      });
+    }
+
+    if (!technicianEmail) {
+      return res.status(400).send({
+        message: "Technician email is required.",
+      });
+    }
+
+    if (
+      !title?.trim() ||
+      !category ||
+      !description?.trim() ||
+      !image?.trim() ||
+      !estimatedDuration?.trim() ||
+      !serviceMode ||
+      !serviceArea?.trim() ||
+      !Number.isFinite(Number(basePrice)) ||
+      Number(basePrice) <= 0
+    ) {
+      return res.status(400).send({
+        message: "Please provide all required service details.",
+      });
+    }
+
+    const result = await db.collection("services").updateOne(
+      {
+        _id: new ObjectId(id),
+        technicianEmail,
+      },
+      {
+        $set: {
+          title: title.trim(),
+          category,
+          description: description.trim(),
+          image: image.trim(),
+          basePrice: Number(basePrice),
+          estimatedDuration: estimatedDuration.trim(),
+          serviceMode,
+          serviceArea: serviceArea.trim(),
+
+          // Every edited service must be reviewed again.
+          approvalStatus: "pending",
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        message: "Service not found or you do not own this service.",
+      });
+    }
+
+    res.send({
+      message: "Service updated. It is now pending admin approval.",
+    });
+  } catch (error) {
+    console.error("Error updating service:", error);
+    res.status(500).send({
+      message: "Failed to update service.",
+    });
+  }
+});
+
+// DELETE: Remove a service
+app.delete("/technician/my-services/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { email } = req.query;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        message: "Invalid service ID.",
+      });
+    }
+
+    if (!email || typeof email !== "string") {
+      return res.status(400).send({
+        message: "Technician email is required.",
+      });
+    }
+
+    const result = await db.collection("services").deleteOne({
+      _id: new ObjectId(id),
+      technicianEmail: email,
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({
+        message: "Service not found or you do not own this service.",
+      });
+    }
+
+    res.send({
+      message: "Service deleted successfully.",
+    });
+  } catch (error) {
+    console.error("Error deleting service:", error);
+    res.status(500).send({
+      message: "Failed to delete service.",
+    });
+  }
+});
+
+// UPDATE: Toggle service availability
+app.patch(
+  "/technician/my-services/:id/availability",
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { technicianEmail, isAvailable } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          message: "Invalid service ID.",
+        });
+      }
+
+      if (
+        !technicianEmail ||
+        typeof isAvailable !== "boolean"
+      ) {
+        return res.status(400).send({
+          message: "Technician email and availability are required.",
+        });
+      }
+
+      const result = await db.collection("services").updateOne(
+        {
+          _id: new ObjectId(id),
+          technicianEmail,
+        },
+        {
+          $set: {
+            isAvailable,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).send({
+          message: "Service not found or you do not own this service.",
+        });
+      }
+
+      res.send({
+        message: `Service is now ${
+          isAvailable ? "available" : "unavailable"
+        }.`,
+        isAvailable,
+      });
+    } catch (error) {
+      console.error("Error updating availability:", error);
+      res.status(500).send({
+        message: "Failed to update availability.",
+      });
+    }
+  }
+);
 
 startServer();
 
