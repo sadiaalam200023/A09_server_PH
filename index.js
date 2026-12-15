@@ -4,37 +4,192 @@ import express from "express";
 import { MongoClient, ObjectId } from "mongodb";
 import "dotenv/config";
 import cors from "cors";
+import Stripe from "stripe";
 
 const app = express();
 const PORT = process.env.PORT || 8000;
 
 app.use(cors());
-app.use(express.json());
+
+const BDT_PER_USD = Number(process.env.BDT_PER_USD || 124.75);
+
+function convertBdtToUsd(bdtAmount) {
+  const usdAmount = Number(bdtAmount) / BDT_PER_USD;
+  return Number(usdAmount.toFixed(2));
+}
 
 // MongoDB connection
 const client = new MongoClient(process.env.MONGODB_URI);
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 let db;
+
+// ==========================================
+// STRIPE WEBHOOK
+// Must be before express.json()
+// ==========================================
+
+app.post(
+  "/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    let event;
+
+    try {
+      const signature = req.headers["stripe-signature"];
+
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        signature,
+        process.env.STRIPE_WEBHOOK_SECRET
+      );
+    } catch (error) {
+      console.error("Webhook signature verification failed:", error.message);
+      return res.status(400).send(`Webhook Error: ${error.message}`);
+    }
+
+    try {
+      if (event.type === "checkout.session.completed") {
+        const session = event.data.object;
+
+        if (session.payment_status !== "paid") {
+          return res.send({ received: true });
+        }
+
+        const bookingId = session.metadata?.bookingId;
+        const amountUsd = Number(session.metadata?.amountUsd);
+        const exchangeRate = Number(session.metadata?.exchangeRate);
+
+        const transactionId =
+          typeof session.payment_intent === "string"
+            ? session.payment_intent
+            : session.payment_intent?.id;
+
+        if (
+          !bookingId ||
+          !ObjectId.isValid(bookingId) ||
+          !transactionId ||
+          !Number.isFinite(amountUsd) ||
+          amountUsd <= 0 ||
+          !Number.isFinite(exchangeRate) ||
+          exchangeRate <= 0
+        ) {
+          return res.status(400).send({
+            message: "Missing or invalid payment information.",
+          });
+        }
+
+        const booking = await db.collection("bookings").findOne({
+          _id: new ObjectId(bookingId),
+        });
+
+        if (!booking) {
+          return res.status(404).send({
+            message: "Booking not found.",
+          });
+        }
+
+        // Recalculate expected USD amount from the original BDT booking price.
+        const expectedUsd = Number(
+          (Number(booking.finalAmount) / exchangeRate).toFixed(2)
+        );
+
+        const expectedAmountInCents = Math.round(expectedUsd * 100);
+
+        if (
+          booking.status !== "completed" ||
+          session.currency !== "usd" ||
+          Math.round(amountUsd * 100) !== expectedAmountInCents ||
+          session.amount_total !== expectedAmountInCents
+        ) {
+          return res.status(400).send({
+            message: "Payment details do not match the booking.",
+          });
+        }
+
+        // Check whether this booking already has a successful payment.
+        const existingPayment = await db.collection("payments").findOne({
+          bookingId: booking._id.toString(),
+        });
+
+        if (!existingPayment) {
+          await db.collection("payments").insertOne({
+            bookingId: booking._id.toString(),
+            serviceTitle: booking.serviceTitle,
+            customerName: booking.customerName,
+            customerEmail: booking.customerEmail,
+            technicianName: booking.technicianName,
+            technicianEmail: booking.technicianEmail,
+            amount: expectedUsd,
+            currency: "usd",
+            transactionId,
+            stripeSessionId: session.id,
+            paymentStatus: "paid",
+            paidAt: new Date(),
+          });
+        }
+
+        // Update booking payment status.
+        await db.collection("bookings").updateOne(
+          {
+            _id: booking._id,
+            paymentStatus: { $ne: "paid" },
+          },
+          {
+            $set: {
+              paymentStatus: "paid",
+              updatedAt: new Date(),
+            },
+          }
+        );
+      }
+
+      return res.send({ received: true });
+    } catch (error) {
+      if (error.code === 11000) {
+        return res.send({ received: true });
+      }
+
+      console.error("Webhook processing error:", error);
+
+      return res.status(500).send({
+        message: "Webhook processing failed.",
+      });
+    }
+  }
+);
+
+// JSON middleware must come after the Stripe webhook.
+app.use(express.json());
 
 async function connectToMongoDB() {
   try {
     await client.connect();
+
     console.log("You successfully connected to MongoDB!");
 
     db = client.db("FixMate");
 
+    // Prevent duplicate records for the same Stripe Checkout Session.
+    await db.collection("payments").createIndex(
+      { stripeSessionId: 1 },
+      { unique: true }
+    );
+
     return db;
-  } catch (err) {
-    console.error("MongoDB connection error:", err);
+  } catch (error) {
+    console.error("MongoDB connection error:", error);
     process.exit(1);
   }
 }
 
-// Home route
+// ==========================================
+// HOME ROUTE
+// ==========================================
+
 app.get("/", (req, res) => {
   res.send({ message: "Server is running fine!" });
 });
-
 
 // ==========================================
 // FEATURED SERVICES
@@ -61,7 +216,6 @@ app.get("/featured-services", async (req, res) => {
     });
   }
 });
-
 
 // ==========================================
 // ALL PUBLIC SERVICES WITH SEARCH AND FILTER
@@ -119,6 +273,7 @@ app.get("/services", async (req, res) => {
       .toArray();
 
     console.log("RESULT COUNT:", services.length);
+
     console.log(
       "RESULT MODES:",
       services.map((service) => service.serviceMode)
@@ -134,6 +289,120 @@ app.get("/services", async (req, res) => {
   }
 });
 
+// ==========================================
+// CUSTOMER: CREATE STRIPE CHECKOUT SESSION
+// Frontend calls POST /customer/bookings/:bookingId/pay
+// ==========================================
+
+app.post("/customer/bookings/:bookingId/pay", async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const { email } = req.body;
+
+    if (!ObjectId.isValid(bookingId)) {
+      return res.status(400).send({
+        message: "Invalid booking ID.",
+      });
+    }
+
+    if (!email || typeof email !== "string") {
+      return res.status(400).send({
+        message: "Customer email is required.",
+      });
+    }
+
+    const booking = await db.collection("bookings").findOne({
+      _id: new ObjectId(bookingId),
+      customerEmail: email.toLowerCase(),
+    });
+
+    if (!booking) {
+      return res.status(404).send({
+        message: "Booking not found.",
+      });
+    }
+
+    if (booking.status !== "completed") {
+      return res.status(400).send({
+        message: "Only completed bookings can be paid.",
+      });
+    }
+
+    if (booking.paymentStatus === "paid") {
+      return res.status(400).send({
+        message: "This booking has already been paid.",
+      });
+    }
+
+    const bdtAmount = Number(booking.finalAmount);
+
+    if (!Number.isFinite(bdtAmount) || bdtAmount <= 0) {
+      return res.status(400).send({
+        message: "Invalid booking amount.",
+      });
+    }
+
+    if (!Number.isFinite(BDT_PER_USD) || BDT_PER_USD <= 0) {
+      return res.status(500).send({
+        message: "The BDT to USD exchange rate is not configured correctly.",
+      });
+    }
+
+    // Keep the original booking amount in BDT.
+    // Convert only the Stripe payment amount to USD.
+    const amountUsd = convertBdtToUsd(bdtAmount);
+    const amountInCents = Math.round(amountUsd * 100);
+
+    if (amountInCents < 50) {
+      return res.status(400).send({
+        message: "The converted amount is below Stripe's minimum charge.",
+      });
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+       allowed_payment_method_types: ["card"],
+
+      customer_email: booking.customerEmail,
+
+      client_reference_id: booking._id.toString(),
+
+      line_items: [
+        {
+          price_data: {
+            currency: "usd",
+            product_data: {
+              name: `FixMate Repair - ${booking.serviceTitle}`,
+              description: `Original service price: BDT ${bdtAmount}`,
+            },
+            unit_amount: amountInCents,
+          },
+          quantity: 1,
+        },
+      ],
+
+      metadata: {
+        bookingId: booking._id.toString(),
+        amountUsd: amountUsd.toFixed(2),
+        exchangeRate: BDT_PER_USD.toString(),
+      },
+
+      success_url: `${process.env.CLIENT_URL}/success?session_id={CHECKOUT_SESSION_ID}`,
+
+      cancel_url: `${process.env.CLIENT_URL}/payment/cancel`,
+    });
+
+    return res.send({
+      url: session.url,
+    });
+  } catch (error) {
+    console.error("Stripe Checkout error:", error);
+
+    return res.status(500).send({
+      message: "Failed to create Stripe Checkout Session.",
+    });
+  }
+});
 
 // ==========================================
 // SINGLE SERVICE DETAILS
@@ -210,7 +479,6 @@ app.get("/admin/dashboard-stats", async (req, res) => {
   }
 });
 
-
 // ==========================================
 // TECHNICIAN: ADD A NEW SERVICE
 // ==========================================
@@ -230,7 +498,6 @@ app.post("/technician/services", async (req, res) => {
       technicianEmail,
     } = req.body;
 
-    // Validate required fields
     if (
       !title?.trim() ||
       !category ||
@@ -249,7 +516,6 @@ app.post("/technician/services", async (req, res) => {
       });
     }
 
-    // Validate category
     const allowedCategories = [
       "Smartphone",
       "Laptop & PC",
@@ -266,7 +532,6 @@ app.post("/technician/services", async (req, res) => {
       });
     }
 
-    // Validate service mode
     const allowedModes = ["Home Visit", "Shop Drop-off"];
 
     if (!allowedModes.includes(serviceMode)) {
@@ -275,7 +540,6 @@ app.post("/technician/services", async (req, res) => {
       });
     }
 
-    // Validate price
     const parsedPrice = Number(basePrice);
 
     if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
@@ -284,7 +548,6 @@ app.post("/technician/services", async (req, res) => {
       });
     }
 
-    // Validate image URL
     let imageUrl;
 
     try {
@@ -301,7 +564,6 @@ app.post("/technician/services", async (req, res) => {
       });
     }
 
-    // Create service document
     const newService = {
       title: title.trim(),
       category,
@@ -336,7 +598,6 @@ app.post("/technician/services", async (req, res) => {
     });
   }
 });
-
 
 // ==========================================
 // TECHNICIAN DASHBOARD STATISTICS
@@ -388,7 +649,6 @@ app.get("/technician/dashboard-stats", async (req, res) => {
   }
 });
 
-
 // ==========================================
 // ADMIN: GET ALL SERVICES
 // ==========================================
@@ -410,7 +670,6 @@ app.get("/admin/services", async (req, res) => {
     });
   }
 });
-
 
 // ==========================================
 // ADMIN: APPROVE OR REJECT A SERVICE
@@ -461,7 +720,6 @@ app.patch("/admin/services/:id/approval", async (req, res) => {
   }
 });
 
-
 // ==========================================
 // CUSTOMER DASHBOARD STATISTICS
 // ==========================================
@@ -509,7 +767,6 @@ app.get("/customer/dashboard-stats", async (req, res) => {
   }
 });
 
-
 // ==========================================
 // CREATE BOOKING
 // ==========================================
@@ -526,7 +783,6 @@ app.post("/bookings", async (req, res) => {
       problemDescription,
     } = req.body;
 
-    // Validate required fields
     if (
       !serviceId ||
       !customerName ||
@@ -541,14 +797,12 @@ app.post("/bookings", async (req, res) => {
       });
     }
 
-    // Validate service ID
     if (!ObjectId.isValid(serviceId)) {
       return res.status(404).send({
         message: "Service not found.",
       });
     }
 
-    // Find approved and available service
     const service = await db.collection("services").findOne({
       _id: new ObjectId(serviceId),
       approvalStatus: "approved",
@@ -561,7 +815,6 @@ app.post("/bookings", async (req, res) => {
       });
     }
 
-    // Validate preferred date
     const bookingDate = new Date(preferredDate);
 
     if (Number.isNaN(bookingDate.getTime())) {
@@ -570,7 +823,6 @@ app.post("/bookings", async (req, res) => {
       });
     }
 
-    // Create booking document
     const newBooking = {
       serviceId: service._id.toString(),
 
@@ -583,7 +835,7 @@ app.post("/bookings", async (req, res) => {
       technicianEmail: service.technicianEmail,
 
       customerName,
-      customerEmail,
+      customerEmail: customerEmail.toLowerCase(),
       customerPhone,
 
       address,
@@ -593,6 +845,9 @@ app.post("/bookings", async (req, res) => {
       status: "requested",
       finalAmount: service.basePrice,
       paymentStatus: "unpaid",
+
+      createdAt: new Date(),
+      updatedAt: new Date(),
     };
 
     const result = await db
@@ -611,22 +866,24 @@ app.post("/bookings", async (req, res) => {
     });
   }
 });
-//
 
 
+// ==========================================
+// TECHNICIAN: GET BOOKING REQUESTS
+// ==========================================
 
 app.get("/technician/requests", async (req, res) => {
   try {
     const { email, status } = req.query;
 
-    if (!email) {
+    if (!email || typeof email !== "string") {
       return res.status(400).send({
         message: "Technician email is required.",
       });
     }
 
     const query = {
-      technicianEmail: email,
+      technicianEmail: email.toLowerCase(),
     };
 
     if (status && status !== "All") {
@@ -641,33 +898,35 @@ app.get("/technician/requests", async (req, res) => {
 
     res.send(requests);
   } catch (error) {
-    console.error(error);
+    console.error("Error fetching technician requests:", error);
+
     res.status(500).send({
       message: "Failed to fetch booking requests.",
     });
   }
 });
 
+// ==========================================
+// TECHNICIAN: UPDATE BOOKING STATUS
+// ==========================================
+
 app.patch("/technician/requests/:id/status", async (req, res) => {
   try {
     const { id } = req.params;
     const { technicianEmail, status, finalAmount } = req.body;
 
-    // Validate booking ID
     if (!ObjectId.isValid(id)) {
       return res.status(400).json({
         message: "Invalid booking ID.",
       });
     }
 
-    // Validate technician email
     if (!technicianEmail) {
       return res.status(400).json({
         message: "Technician email is required.",
       });
     }
 
-    // Validate requested status
     const allowedStatuses = [
       "accepted",
       "rejected",
@@ -681,10 +940,9 @@ app.patch("/technician/requests/:id/status", async (req, res) => {
       });
     }
 
-    // Find booking assigned to this technician
     const booking = await db.collection("bookings").findOne({
       _id: new ObjectId(id),
-      technicianEmail: technicianEmail,
+      technicianEmail: technicianEmail.toLowerCase(),
     });
 
     if (!booking) {
@@ -693,7 +951,6 @@ app.patch("/technician/requests/:id/status", async (req, res) => {
       });
     }
 
-    // Validate status transitions
     const validTransitions = {
       requested: ["accepted", "rejected"],
       accepted: ["in-progress"],
@@ -706,13 +963,11 @@ app.patch("/technician/requests/:id/status", async (req, res) => {
       });
     }
 
-    // Prepare update fields
     const updateFields = {
-      status: status,
+      status,
       updatedAt: new Date(),
     };
 
-    // Validate and save final amount when completing a job
     if (status === "completed") {
       const amount = Number(finalAmount);
 
@@ -722,14 +977,14 @@ app.patch("/technician/requests/:id/status", async (req, res) => {
         });
       }
 
+      // Final amount is stored in BDT.
       updateFields.finalAmount = amount;
     }
 
-    // Update booking
     const result = await db.collection("bookings").updateOne(
       {
         _id: new ObjectId(id),
-        technicianEmail: technicianEmail,
+        technicianEmail: technicianEmail.toLowerCase(),
         status: booking.status,
       },
       {
@@ -755,19 +1010,25 @@ app.patch("/technician/requests/:id/status", async (req, res) => {
   }
 });
 
+// ==========================================
+// CUSTOMER: GET ALL BOOKINGS
+// ==========================================
 
 app.get("/customer/bookings", async (req, res) => {
   try {
     const { email } = req.query;
 
-    if (!email) {
+    if (!email || typeof email !== "string") {
       return res.status(400).json({
         message: "Customer email is required.",
       });
     }
 
-    const bookings = await db.collection("bookings")
-      .find({ customerEmail: email })
+    const bookings = await db
+      .collection("bookings")
+      .find({
+        customerEmail: email.toLowerCase(),
+      })
       .sort({ createdAt: -1 })
       .toArray();
 
@@ -780,6 +1041,10 @@ app.get("/customer/bookings", async (req, res) => {
     });
   }
 });
+
+// ==========================================
+// CUSTOMER: CANCEL BOOKING
+// ==========================================
 
 app.patch("/customer/bookings/:id/cancel", async (req, res) => {
   try {
@@ -801,7 +1066,7 @@ app.patch("/customer/bookings/:id/cancel", async (req, res) => {
     const result = await db.collection("bookings").updateOne(
       {
         _id: new ObjectId(id),
-        customerEmail: email,
+        customerEmail: email.toLowerCase(),
         status: "requested",
       },
       {
@@ -831,19 +1096,9 @@ app.patch("/customer/bookings/:id/cancel", async (req, res) => {
 });
 
 // ==========================================
-// START SERVER
+// TECHNICIAN: GET OWN SERVICES
 // ==========================================
 
-async function startServer() {
-  await connectToMongoDB();
-
-  app.listen(PORT, () => {
-    console.log(`Server is running on port ${PORT}`);
-  });
-}
-
-//
-// GET: Fetch services created by a technician
 app.get("/technician/my-services", async (req, res) => {
   try {
     const { email } = req.query;
@@ -856,23 +1111,30 @@ app.get("/technician/my-services", async (req, res) => {
 
     const services = await db
       .collection("services")
-      .find({ technicianEmail: email })
+      .find({
+        technicianEmail: email.toLowerCase(),
+      })
       .sort({ createdAt: -1 })
       .toArray();
 
     res.send(services);
   } catch (error) {
     console.error("Error fetching technician services:", error);
+
     res.status(500).send({
       message: "Failed to fetch services.",
     });
   }
 });
 
-// UPDATE: Edit a service
+// ==========================================
+// TECHNICIAN: UPDATE SERVICE
+// ==========================================
+
 app.patch("/technician/my-services/:id", async (req, res) => {
   try {
     const { id } = req.params;
+
     const {
       technicianEmail,
       title,
@@ -916,7 +1178,7 @@ app.patch("/technician/my-services/:id", async (req, res) => {
     const result = await db.collection("services").updateOne(
       {
         _id: new ObjectId(id),
-        technicianEmail,
+        technicianEmail: technicianEmail.toLowerCase(),
       },
       {
         $set: {
@@ -929,7 +1191,7 @@ app.patch("/technician/my-services/:id", async (req, res) => {
           serviceMode,
           serviceArea: serviceArea.trim(),
 
-          // Every edited service must be reviewed again.
+          // Edited services require admin approval again.
           approvalStatus: "pending",
           updatedAt: new Date(),
         },
@@ -947,13 +1209,17 @@ app.patch("/technician/my-services/:id", async (req, res) => {
     });
   } catch (error) {
     console.error("Error updating service:", error);
+
     res.status(500).send({
       message: "Failed to update service.",
     });
   }
 });
 
-// DELETE: Remove a service
+// ==========================================
+// TECHNICIAN: DELETE SERVICE
+// ==========================================
+
 app.delete("/technician/my-services/:id", async (req, res) => {
   try {
     const { id } = req.params;
@@ -973,7 +1239,7 @@ app.delete("/technician/my-services/:id", async (req, res) => {
 
     const result = await db.collection("services").deleteOne({
       _id: new ObjectId(id),
-      technicianEmail: email,
+      technicianEmail: email.toLowerCase(),
     });
 
     if (result.deletedCount === 0) {
@@ -987,13 +1253,17 @@ app.delete("/technician/my-services/:id", async (req, res) => {
     });
   } catch (error) {
     console.error("Error deleting service:", error);
+
     res.status(500).send({
       message: "Failed to delete service.",
     });
   }
 });
 
-// UPDATE: Toggle service availability
+// ==========================================
+// TECHNICIAN: TOGGLE SERVICE AVAILABILITY
+// ==========================================
+
 app.patch(
   "/technician/my-services/:id/availability",
   async (req, res) => {
@@ -1019,7 +1289,7 @@ app.patch(
       const result = await db.collection("services").updateOne(
         {
           _id: new ObjectId(id),
-          technicianEmail,
+          technicianEmail: technicianEmail.toLowerCase(),
         },
         {
           $set: {
@@ -1043,6 +1313,7 @@ app.patch(
       });
     } catch (error) {
       console.error("Error updating availability:", error);
+
       res.status(500).send({
         message: "Failed to update availability.",
       });
@@ -1050,5 +1321,33 @@ app.patch(
   }
 );
 
-startServer();
+// ==========================================
+// START SERVER
+// Keep this at the very bottom.
+// ==========================================
 
+async function startServer() {
+  if (!process.env.STRIPE_SECRET_KEY) {
+    throw new Error(
+      "STRIPE_SECRET_KEY is missing from the backend .env file."
+    );
+  }
+
+  if (!process.env.STRIPE_WEBHOOK_SECRET) {
+    console.warn(
+      "STRIPE_WEBHOOK_SECRET is missing. Stripe webhooks will not work."
+    );
+  }
+
+  if (!Number.isFinite(BDT_PER_USD) || BDT_PER_USD <= 0) {
+    throw new Error("BDT_PER_USD must be a positive number.");
+  }
+
+  await connectToMongoDB();
+
+  app.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+  });
+}
+
+startServer();
