@@ -404,6 +404,38 @@ app.post("/customer/bookings/:bookingId/pay", async (req, res) => {
   }
 });
 
+// CUSTOMER: GET PAYMENT HISTORY
+// ==========================================
+
+app.get("/customer/payments", async (req, res) => {
+  try {
+    const { email } = req.query;
+
+    if (!email || typeof email !== "string") {
+      return res.status(400).send({
+        message: "Customer email is required.",
+      });
+    }
+
+    const payments = await db
+      .collection("payments")
+      .find({
+        customerEmail: email.trim().toLowerCase(),
+        paymentStatus: "paid",
+      })
+      .sort({ paidAt: -1 })
+      .toArray();
+
+    res.status(200).send(payments);
+  } catch (error) {
+    console.error("Customer payment history error:", error);
+
+    res.status(500).send({
+      message: "Failed to fetch payment history.",
+    });
+  }
+});
+
 // ==========================================
 // SINGLE SERVICE DETAILS
 // ==========================================
@@ -671,6 +703,83 @@ app.get("/admin/services", async (req, res) => {
   }
 });
 
+// ==========================================
+// TECHNICIAN: GET EARNINGS
+// ==========================================
+
+app.get("/technician/earnings", async (req, res) => {
+  try {
+    const { email } = req.query;
+
+    if (!email || typeof email !== "string") {
+      return res.status(400).send({
+        message: "Technician email is required.",
+      });
+    }
+
+    const payments = await db
+      .collection("payments")
+      .find({
+        technicianEmail: email.trim().toLowerCase(),
+        paymentStatus: "paid",
+      })
+      .sort({ paidAt: -1 })
+      .toArray();
+
+    const totalEarnings = payments.reduce(
+      (total, payment) => total + Number(payment.amount || 0),
+      0
+    );
+
+    res.status(200).send({
+      totalEarnings: Number(totalEarnings.toFixed(2)),
+      totalPayments: payments.length,
+      payments,
+    });
+  } catch (error) {
+    console.error("Technician earnings error:", error);
+
+    res.status(500).send({
+      message: "Failed to fetch technician earnings.",
+    });
+  }
+});
+
+// ==========================================
+// ADMIN: GET ALL TRANSACTIONS
+// ==========================================
+
+app.get("/admin/transactions", async (req, res) => {
+  try {
+    // Fetch every payment document, newest first.
+    const payments = await db
+      .collection("payments")
+      .find({})
+      .sort({ paidAt: -1 })
+      .toArray();
+
+    // Calculate revenue from successful payments only.
+    const totalRevenue = payments.reduce((total, payment) => {
+      if (payment.paymentStatus !== "paid") {
+        return total;
+      }
+
+      return total + Number(payment.amount || 0);
+    }, 0);
+
+    res.status(200).send({
+      payments,
+      totalRevenue: Number(totalRevenue.toFixed(2)),
+      totalTransactions: payments.length,
+    });
+  } catch (error) {
+    console.error("Admin transactions error:", error);
+
+    res.status(500).send({
+      message: "Failed to fetch transactions.",
+    });
+  }
+});
 // ==========================================
 // ADMIN: APPROVE OR REJECT A SERVICE
 // ==========================================
